@@ -1,0 +1,72 @@
+{
+  "schema_version": "0.1",
+  "name": "Agent Builder Agent",
+  "description": "A meta-agent that takes a digital twin use case description and generates a fully customised, LPI-connected, source-cited starter agent.py. It queries 5 LPI tools to understand the domain, then produces ready-to-run Python code with every decision explained and traced back to the LPI tool that informed it.",
+  "version": "1.0.0",
+  "author": {
+    "name": "Sania Gurung",
+    "github": "SANIAGRG",
+    "email": "saniagurung5452@gmail.com"
+  },
+  "url": "https://github.com/SANIAGRG/lpi-agent-builder",
+  "capabilities": {
+    "accepts": "Natural language description of a digital twin use case",
+    "produces": "A customised agent.py file with pre-filled LPI tool calls, inline citations, and Ollama model recommendation",
+    "explains": "Every generated decision cites the LPI tool that produced it via [SOURCE: LPI/tool_name] annotations"
+  },
+  "skills": [
+    {
+      "id": "generate_agent",
+      "name": "Generate Starter Agent",
+      "description": "Given a digital twin description, queries the LPI and produces a domain-specific starter agent.py",
+      "input_modes": ["text"],
+      "output_modes": ["file", "text"],
+      "examples": [
+        "health monitoring twin for ICU patients",
+        "smart building energy optimisation twin",
+        "agriculture crop yield prediction twin"
+      ]
+    },
+    {
+      "id": "domain_detection",
+      "name": "Domain & Phase Detection",
+      "description": "Automatically detects the industry and primary SMILE phase from the use case description",
+      "input_modes": ["text"],
+      "output_modes": ["text"]
+    },
+    {
+      "id": "model_recommendation",
+      "name": "LLM Model Recommendation",
+      "description": "Recommends the best local Ollama model for the detected domain and explains why",
+      "input_modes": ["text"],
+      "output_modes": ["text"]
+    }
+  ],
+  "lpi_tools_used": [
+    "smile_overview",
+    "query_knowledge",
+    "get_case_studies",
+    "get_insights",
+    "smile_phase_detail"
+  ],
+  "protocols": {
+    "mcp": {
+      "transport": "stdio",
+      "server": "lpi-developer-kit/dist/src/index.js"
+    },
+    "a2a": {
+      "agent_card": ".well-known/agent.json"
+    }
+  },
+  "requirements": {
+    "runtime": "Python 3.10+",
+    "node": "18+",
+    "ollama": "any locally pulled model",
+    "external_packages": "none (stdlib only)"
+  },
+  "explainability": {
+    "method": "inline_citation",
+    "description": "Every section of the generated agent.py contains a comment citing which LPI tool provided that piece of context. The builder agent itself prints a full provenance log after every run.",
+    "provenance_format": "[SOURCE: LPI/tool_name]"
+  }
+}
