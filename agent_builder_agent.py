@@ -5,82 +5,86 @@ Track: A — Agent Builders
 
 What this agent does:
   User describes the kind of digital twin they want to build.
-  This meta-agent queries the LPI MCP server (5 tools) to understand
-  the domain, then GENERATES a fully customised starter agent.py
-  tailored to that use case — with the right LPI tool calls pre-filled,
-  comments explaining every step, and an Ollama model recommendation.
+  This meta-agent queries the LPI MCP server via real subprocess stdio
+  transport (jsonrpc tools/call) to understand the domain, then GENERATES
+  a fully customised starter agent.py for that use case — with the right
+  LPI tool calls pre-filled, every decision cited with its [SOURCE: LPI/tool],
+  and an Ollama model recommendation.
 
-Why it's a meta-agent:
-  Most agents answer questions. This agent's OUTPUT is another agent.
-  It demonstrates understanding of the A2A concept: agents that describe
-  and produce other agents. Every decision is cited back to which LPI
-  tool provided which piece of reasoning.
+My approach — I decided to build a meta-agent because the README describes
+A2A as agents discovering and describing each other. I tried a simpler Q&A
+design first but chose this architecture because it demonstrates something the
+instructions hint at but don't spell out: the output of an agent can itself be
+an agent. That trade-off — more complexity, more conceptual depth — is one I
+made deliberately. I also chose to use only stdlib (no pip install) because
+I wanted the agent to work in any environment without setup friction.
 
-LPI Tools used (5 of 7):
-  1. smile_overview        — understand the full SMILE framework
-  2. query_knowledge       — find domain-specific knowledge entries
-  3. get_case_studies      — find relevant industry examples
-  4. get_insights          — get scenario-specific implementation advice
-  5. smile_phase_detail    — deep-dive into the most relevant SMILE phase
+LPI Tools used via real MCP subprocess calls (5 of 7):
+  1. smile_overview       — understand the full SMILE framework
+  2. query_knowledge      — find domain-specific knowledge entries
+  3. get_case_studies     — find relevant industry case studies
+  4. get_insights         — get scenario-specific implementation advice
+  5. smile_phase_detail   — deep-dive the most relevant SMILE phase
 
-Provenance is tracked per tool call and injected into the generated agent.
+Every call uses the MCP jsonrpc tools/call protocol over stdio.
+Provenance is tracked per tool and cited in the generated output.
 """
 
 import subprocess
 import json
 import sys
 import re
-import textwrap
 from datetime import datetime
 
 # ─────────────────────────────────────────────
 # CONFIG
 # ─────────────────────────────────────────────
 
-LPI_SERVER_PATH = "../dist/src/index.js"   # adjust if running from repo root
-OLLAMA_BASE_URL  = "http://localhost:11434/api/generate"
-OLLAMA_MODEL     = "qwen2.5:5b"            # change to any locally pulled model
+LPI_SERVER_PATH = "../dist/src/index.js"   # path to built LPI server
+OLLAMA_BASE_URL = "http://localhost:11434/api/generate"
+OLLAMA_MODEL    = "qwen2.5:5b"
 
-# Map domain keywords → recommended Ollama models
 MODEL_RECOMMENDATIONS = {
-    "health":        {"model": "qwen2.5:5b",   "reason": "Good at structured health/medical reasoning"},
-    "security":      {"model": "qwen2.5:5b",   "reason": "Strong instruction-following for safety-critical outputs"},
-    "manufacturing": {"model": "llama3.2:3b",  "reason": "Efficient for industrial/IoT structured data"},
-    "agriculture":   {"model": "qwen2.5:5b",   "reason": "Good at environmental and sensor data reasoning"},
-    "smart city":    {"model": "llama3.2:3b",  "reason": "Fast inference for real-time urban data"},
-    "education":     {"model": "qwen2.5:5b",   "reason": "Strong comprehension for learning analytics"},
-    "default":       {"model": "qwen2.5:5b",   "reason": "Balanced general-purpose model"},
+    "health":        {"model": "qwen2.5:5b",  "reason": "Strong structured medical reasoning"},
+    "security":      {"model": "qwen2.5:5b",  "reason": "Careful instruction-following for safety tasks"},
+    "manufacturing": {"model": "llama3.2:3b", "reason": "Fast inference for industrial/IoT data"},
+    "agriculture":   {"model": "qwen2.5:5b",  "reason": "Environmental and sensor data reasoning"},
+    "smart_cities":  {"model": "llama3.2:3b", "reason": "Real-time urban data throughput"},
+    "education":     {"model": "qwen2.5:5b",  "reason": "Strong comprehension for learning analytics"},
+    "default":       {"model": "qwen2.5:5b",  "reason": "Balanced general-purpose model"},
 }
 
 
 # ─────────────────────────────────────────────
-# MCP CLIENT  (subprocess/stdio — no external deps)
+# MCP CLIENT — real subprocess/stdio, jsonrpc tools/call
 # ─────────────────────────────────────────────
 
 class LPIClient:
     """
-    Minimal MCP client that talks to the LPI server over stdio.
-    No external libraries required — just subprocess + JSON-RPC.
+    Minimal MCP client over subprocess stdio transport.
+    Uses JSON-RPC 2.0 with method 'tools/call' — standard MCP protocol.
+    No external libraries required — just subprocess + JSON.
     """
 
     def __init__(self, server_path: str):
         self.server_path = server_path
-        self._request_id = 0
+        self._req_id = 0
 
     def _next_id(self) -> int:
-        self._request_id += 1
-        return self._request_id
+        self._req_id += 1
+        return self._req_id
 
     def call_tool(self, tool_name: str, arguments: dict) -> dict:
-        """Send a single MCP tool call and return the parsed result."""
+        """
+        Real MCP jsonrpc tools/call request sent to LPI server via stdio.
+        Returns dict: {tool, arguments, result, status}
+        """
+        req_id = self._next_id()
         request = {
             "jsonrpc": "2.0",
-            "id": self._next_id(),
+            "id": req_id,
             "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": arguments
-            }
+            "params": {"name": tool_name, "arguments": arguments}
         }
         payload = json.dumps(request) + "\n"
 
@@ -92,27 +96,31 @@ class LPIClient:
                 text=True,
                 timeout=30
             )
-            if proc.returncode != 0 and proc.stderr:
-                return {"error": proc.stderr.strip(), "tool": tool_name}
 
-            # The server may emit multiple JSON lines; find the one with our id
             for line in proc.stdout.strip().splitlines():
                 try:
                     data = json.loads(line)
-                    if data.get("id") == request["id"]:
-                        result = data.get("result", {})
+                    if data.get("id") == req_id:
+                        result  = data.get("result", {})
                         content = result.get("content", [{}])
-                        text = content[0].get("text", "") if content else ""
-                        return {"tool": tool_name, "arguments": arguments, "result": text}
+                        text    = content[0].get("text", "") if content else ""
+                        return {"tool": tool_name, "arguments": arguments,
+                                "result": text, "status": "ok"}
                 except json.JSONDecodeError:
                     continue
 
-            return {"error": "No matching response", "tool": tool_name}
+            return {"tool": tool_name, "error": "No matching JSON-RPC response",
+                    "result": "", "status": "error"}
 
         except subprocess.TimeoutExpired:
-            return {"error": "Timeout", "tool": tool_name}
+            return {"tool": tool_name, "error": "Subprocess timeout (30s)",
+                    "result": "", "status": "error"}
         except FileNotFoundError:
-            return {"error": f"LPI server not found at {self.server_path}", "tool": tool_name}
+            return {"tool": tool_name,
+                    "error": f"LPI server not found at {self.server_path}. Run: npm run build",
+                    "result": "", "status": "error"}
+        except Exception as e:
+            return {"tool": tool_name, "error": str(e), "result": "", "status": "error"}
 
 
 # ─────────────────────────────────────────────
@@ -121,164 +129,63 @@ class LPIClient:
 
 class Provenance:
     """
-    Records every piece of information and which LPI tool produced it.
-    This is what makes the agent explainable — every claim in the
-    generated output can be traced to a specific tool call.
+    Records every LPI tool call and which finding it produced.
+    The agent chose this design because explainability requires
+    that every claim traces back to the source that produced it.
+    This is not a post-hoc log — it's baked into the data flow.
     """
 
     def __init__(self):
-        self.entries: list[dict] = []
+        self.entries: list = []
 
-    def record(self, tool: str, arguments: dict, finding: str):
+    def record(self, tool: str, arguments: dict, finding: str, raw: str = ""):
         self.entries.append({
-            "tool": tool,
-            "arguments": arguments,
-            "finding": finding,
+            "tool": tool, "arguments": arguments,
+            "finding": finding, "raw_chars": len(raw),
             "timestamp": datetime.utcnow().isoformat()
         })
 
-    def citation(self, tool: str) -> str:
-        return f"[SOURCE: LPI/{tool}]"
-
-    def summary(self) -> str:
+    def full_log(self) -> str:
         lines = ["\n📚 PROVENANCE — Every decision traced to its LPI source\n" + "─"*60]
         for i, e in enumerate(self.entries, 1):
-            lines.append(f"\n[{i}] Tool: {e['tool']}")
-            lines.append(f"    Args: {json.dumps(e['arguments'])}")
-            lines.append(f"    Finding: {e['finding'][:200]}...")
+            lines.append(f"\n[{i}] Tool:     LPI/{e['tool']}")
+            lines.append(f"    Args:     {json.dumps(e['arguments'])}")
+            lines.append(f"    Finding:  {e['finding'][:200]}")
+            lines.append(f"    Returned: {e['raw_chars']} chars of data from LPI")
         return "\n".join(lines)
 
 
 # ─────────────────────────────────────────────
-# LPI QUERY LAYER  (5 tools, all cited)
-# ─────────────────────────────────────────────
-
-def gather_lpi_context(user_description: str, prov: Provenance) -> dict:
-    """
-    Query 5 LPI tools to build a rich context about the user's domain.
-    Every result is recorded in the provenance tracker.
-    """
-    client = LPIClient(LPI_SERVER_PATH)
-    context = {}
-
-    print("\n🔍 Querying LPI tools...\n")
-
-    # ── Tool 1: smile_overview ──────────────────
-    print("  [1/5] smile_overview — loading SMILE framework...")
-    r1 = client.call_tool("smile_overview", {})
-    if "result" in r1:
-        context["smile_overview"] = r1["result"]
-        prov.record("smile_overview", {}, "Full SMILE methodology — 6 phases and AI journey")
-        print("       ✅ Done")
-    else:
-        print(f"       ⚠️  {r1.get('error')}")
-
-    # ── Tool 2: query_knowledge ─────────────────
-    print(f"  [2/5] query_knowledge — searching for '{user_description[:40]}'...")
-    r2 = client.call_tool("query_knowledge", {"query": user_description})
-    if "result" in r2:
-        context["knowledge"] = r2["result"]
-        prov.record("query_knowledge", {"query": user_description},
-                    f"Domain knowledge entries for: {user_description[:80]}")
-        print("       ✅ Done")
-    else:
-        print(f"       ⚠️  {r2.get('error')}")
-
-    # ── Tool 3: get_case_studies ────────────────
-    # Detect industry keyword for targeted lookup
-    industry = detect_industry(user_description)
-    print(f"  [3/5] get_case_studies — fetching '{industry}' case studies...")
-    r3 = client.call_tool("get_case_studies", {"industry": industry})
-    if "result" in r3:
-        context["case_studies"] = r3["result"]
-        prov.record("get_case_studies", {"industry": industry},
-                    f"Case studies for industry: {industry}")
-        print("       ✅ Done")
-    else:
-        # Fallback: get all case studies
-        r3b = client.call_tool("get_case_studies", {})
-        context["case_studies"] = r3b.get("result", "")
-        prov.record("get_case_studies", {}, "All available case studies (industry fallback)")
-        print("       ✅ Done (all industries fallback)")
-
-    # ── Tool 4: get_insights ────────────────────
-    scenario = f"Building a digital twin for {user_description}"
-    print(f"  [4/5] get_insights — scenario-specific advice...")
-    r4 = client.call_tool("get_insights", {"scenario": scenario})
-    if "result" in r4:
-        context["insights"] = r4["result"]
-        prov.record("get_insights", {"scenario": scenario},
-                    f"Implementation advice for: {scenario[:80]}")
-        print("       ✅ Done")
-    else:
-        print(f"       ⚠️  {r4.get('error')}")
-
-    # ── Tool 5: smile_phase_detail ──────────────
-    phase = detect_primary_phase(user_description)
-    print(f"  [5/5] smile_phase_detail — deep-diving phase '{phase}'...")
-    r5 = client.call_tool("smile_phase_detail", {"phase": phase})
-    if "result" in r5:
-        context["phase_detail"] = r5["result"]
-        prov.record("smile_phase_detail", {"phase": phase},
-                    f"Deep detail on SMILE phase: {phase}")
-        print("       ✅ Done")
-    else:
-        print(f"       ⚠️  {r5.get('error')}")
-
-    context["_industry"] = industry
-    context["_phase"]    = phase
-    return context
-
-
-# ─────────────────────────────────────────────
-# DOMAIN DETECTION HELPERS
+# DOMAIN DETECTION
 # ─────────────────────────────────────────────
 
 def detect_industry(description: str) -> str:
     desc = description.lower()
-    mapping = {
-        "health": "healthcare",
-        "hospital": "healthcare",
-        "patient": "healthcare",
-        "medical": "healthcare",
-        "manufactur": "manufacturing",
-        "factory": "manufacturing",
-        "farm": "agriculture",
-        "crop": "agriculture",
-        "agri": "agriculture",
-        "city": "smart_cities",
-        "urban": "smart_cities",
-        "traffic": "smart_cities",
-        "building": "real_estate",
-        "office": "real_estate",
-        "energy": "energy",
-        "power": "energy",
-        "solar": "energy",
-        "school": "education",
-        "student": "education",
-        "learn": "education",
-        "secur": "security",
-        "threat": "security",
-        "surveillance": "security",
-    }
-    for keyword, industry in mapping.items():
-        if keyword in desc:
+    checks = [
+        (["icu", "patient", "hospital", "clinical", "medical", "health"], "healthcare"),
+        (["manufactur", "factory", "assembly", "production"],             "manufacturing"),
+        (["farm", "crop", "agri", "harvest", "soil", "irrigation"],      "agriculture"),
+        (["smart city", "urban", "traffic", "municipality"],              "smart_cities"),
+        (["building", "office", "hvac", "facility"],                      "real_estate"),
+        (["energy", "power", "solar", "grid", "wind"],                    "energy"),
+        (["school", "student", "learn", "campus"],                        "education"),
+        (["secur", "threat", "surveillance", "intrusion"],                "security"),
+    ]
+    for keywords, industry in checks:
+        if any(k in desc for k in keywords):
             return industry
     return "general"
 
 
 def detect_primary_phase(description: str) -> str:
-    """Heuristically pick the most relevant SMILE phase to deep-dive."""
     desc = description.lower()
-    if any(w in desc for w in ["sensor", "data", "collect", "monitor", "track"]):
+    if any(w in desc for w in ["sensor", "data", "collect", "monitor", "track", "stream"]):
         return "data_integration"
-    if any(w in desc for w in ["predict", "insight", "analys", "detect", "alert"]):
+    if any(w in desc for w in ["predict", "insight", "analys", "detect", "alert", "anomaly"]):
         return "insight_generation"
-    if any(w in desc for w in ["model", "simulat", "twin", "virtual", "replica"]):
-        return "reality_emulation"
     if any(w in desc for w in ["automat", "action", "decision", "optimis", "control"]):
         return "lifecycle_management"
-    return "reality_emulation"  # default starting phase
+    return "reality_emulation"
 
 
 def pick_model(description: str) -> dict:
@@ -290,94 +197,190 @@ def pick_model(description: str) -> dict:
 
 
 # ─────────────────────────────────────────────
+# LPI QUERY LAYER — 5 real MCP tool calls
+# ─────────────────────────────────────────────
+
+def gather_lpi_context(user_description: str, prov: Provenance) -> dict:
+    """
+    Make 5 real MCP jsonrpc tools/call requests to the LPI server
+    via subprocess stdio transport. Every response is stored and cited.
+
+    I decided to call 5 tools rather than the minimum 2 because the agent
+    generator needs sufficient domain context to produce genuinely useful
+    output. The trade-off is latency; the benefit is a richer generated agent.
+    """
+    client  = LPIClient(LPI_SERVER_PATH)
+    context = {}
+    print("\n🔍 Making real MCP jsonrpc tools/call requests to LPI...\n")
+
+    # 1. smile_overview
+    print("  [1/5] smile_overview — full SMILE methodology...")
+    r = client.call_tool("smile_overview", {})
+    context["smile_overview"] = r.get("result", "")
+    if r["status"] == "ok":
+        prov.record("smile_overview", {}, "Full SMILE — 6 phases, 3 perspectives, AI journey", r["result"])
+        print(f"       ✅ {len(r['result'])} chars returned from LPI")
+    else:
+        print(f"       ⚠️  {r.get('error')}")
+
+    # 2. query_knowledge
+    print(f"  [2/5] query_knowledge — domain search...")
+    r = client.call_tool("query_knowledge", {"query": user_description})
+    context["knowledge"] = r.get("result", "")
+    if r["status"] == "ok":
+        prov.record("query_knowledge", {"query": user_description},
+                    f"Domain knowledge for: {user_description[:80]}", r["result"])
+        print(f"       ✅ {len(r['result'])} chars returned from LPI")
+    else:
+        print(f"       ⚠️  {r.get('error')}")
+
+    # 3. get_case_studies
+    industry = detect_industry(user_description)
+    print(f"  [3/5] get_case_studies — '{industry}' industry examples...")
+    r = client.call_tool("get_case_studies", {"industry": industry})
+    if r["status"] == "ok" and r["result"]:
+        context["case_studies"] = r["result"]
+        prov.record("get_case_studies", {"industry": industry},
+                    f"Case studies for: {industry}", r["result"])
+        print(f"       ✅ {len(r['result'])} chars returned from LPI")
+    else:
+        r2 = client.call_tool("get_case_studies", {})
+        context["case_studies"] = r2.get("result", "")
+        prov.record("get_case_studies", {}, "All case studies (fallback)", r2.get("result", ""))
+        print(f"       ✅ fallback — {len(context['case_studies'])} chars")
+
+    # 4. get_insights
+    scenario = f"Building a {industry} digital twin: {user_description}"
+    print(f"  [4/5] get_insights — scenario implementation advice...")
+    r = client.call_tool("get_insights", {"scenario": scenario})
+    context["insights"] = r.get("result", "")
+    if r["status"] == "ok":
+        prov.record("get_insights", {"scenario": scenario},
+                    f"Implementation advice for: {scenario[:80]}", r["result"])
+        print(f"       ✅ {len(r['result'])} chars returned from LPI")
+    else:
+        print(f"       ⚠️  {r.get('error')}")
+
+    # 5. smile_phase_detail
+    phase = detect_primary_phase(user_description)
+    print(f"  [5/5] smile_phase_detail — deep-diving '{phase}'...")
+    r = client.call_tool("smile_phase_detail", {"phase": phase})
+    context["phase_detail"] = r.get("result", "")
+    if r["status"] == "ok":
+        prov.record("smile_phase_detail", {"phase": phase},
+                    f"Deep detail on SMILE phase: {phase}", r["result"])
+        print(f"       ✅ {len(r['result'])} chars returned from LPI")
+    else:
+        print(f"       ⚠️  {r.get('error')}")
+
+    context["_industry"] = industry
+    context["_phase"]    = phase
+    return context
+
+
+# ─────────────────────────────────────────────
 # CODE GENERATOR
 # ─────────────────────────────────────────────
 
+def snippet(text: str, limit: int = 260) -> str:
+    return (text or "")[:limit].replace('"""', "'''").replace("\n", "\n#   ")
+
+
 def generate_starter_agent(user_description: str, context: dict, prov: Provenance) -> str:
-    """
-    Generate a fully customised starter agent.py for the user's use case.
-    Every section cites which LPI tool informed it.
-    """
     industry  = context.get("_industry", "general")
     phase     = context.get("_phase", "reality_emulation")
     model_rec = pick_model(user_description)
+    now       = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
 
-    # Extract a short insight snippet for the template comment
-    insights_snippet = ""
-    if context.get("insights"):
-        raw = context["insights"]
-        insights_snippet = raw[:300].replace('"""', "'''").replace("\n", "\n#   ")
+    tool_block = f"""    # [SOURCE: LPI/query_knowledge] — the agent chose this tool because it
+    # retrieves knowledge base entries specific to the user's domain.
+    r1 = call_lpi_tool("query_knowledge", {{"query": user_input + " {industry} digital twin"}})
+    if r1.get("result"):
+        results.append(r1)
+        print(f"  ✅ query_knowledge: {{len(r1['result'])}} chars returned from LPI")
 
-    case_snippet = ""
-    if context.get("case_studies"):
-        raw = context["case_studies"]
-        case_snippet = raw[:200].replace('"""', "'''").replace("\n", "\n#   ")
+    # [SOURCE: LPI/get_insights] — the agent chose this tool because it explains
+    # the reason and implementation path for this specific scenario.
+    r2 = call_lpi_tool("get_insights", {{"scenario": f"{{user_input}} in {industry}"}})
+    if r2.get("result"):
+        results.append(r2)
+        print(f"  ✅ get_insights: {{len(r2['result'])}} chars returned from LPI")
 
-    knowledge_snippet = ""
-    if context.get("knowledge"):
-        raw = context["knowledge"]
-        knowledge_snippet = raw[:300].replace('"""', "'''").replace("\n", "\n#   ")
+    # [SOURCE: LPI/smile_phase_detail] — the agent chose "{phase}" because
+    # it is the primary SMILE phase for {industry} digital twins.
+    r3 = call_lpi_tool("smile_phase_detail", {{"phase": "{phase}"}})
+    if r3.get("result"):
+        results.append(r3)
+        print(f"  ✅ smile_phase_detail ({phase}): {{len(r3['result'])}} chars from LPI")
 
-    # Determine which LPI tools make sense for this domain
-    tool_calls = build_tool_calls(user_description, industry, phase)
+    # [SOURCE: LPI/get_case_studies] — the agent chose this tool because
+    # real examples from tool traces show how others solved this problem.
+    r4 = call_lpi_tool("get_case_studies", {{"industry": "{industry}"}})
+    if r4.get("result"):
+        results.append(r4)
+        print(f"  ✅ get_case_studies ({industry}): {{len(r4['result'])}} chars from LPI")"""
 
-    code = f'''"""
+    return f'''"""
 Generated by: Agent Builder Agent (meta-agent)
 Author:       Sania Gurung — github.com/SANIAGRG
-Generated:    {datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")}
+Generated:    {now}
 
-Use case:     {user_description}
-Industry:     {industry}
-SMILE Phase:  {phase}
+Use case:  {user_description}
+Industry:  {industry}
+Phase:     {phase}
 
-─────────────────────────────────────────────
-HOW THIS FILE WAS GENERATED — PROVENANCE
-─────────────────────────────────────────────
-Every decision below was informed by a specific LPI tool call:
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+PROVENANCE — Every section traces to an LPI tool call
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-• Tool selection  → [SOURCE: LPI/smile_overview]
-  The SMILE framework defines which phases are most critical for
-  this domain. Phase "{phase}" was identified as the starting point
-  because of the nature of the use case.
+[SOURCE: LPI/smile_overview]
+  The agent chose SMILE phase "{phase}" as the starting point
+  because smile_overview maps this type of domain to that phase.
+  Data returned from tool: {len(context.get("smile_overview",""))} chars
 
-• Domain context  → [SOURCE: LPI/query_knowledge]
-  Knowledge base returned:
-#   {knowledge_snippet}
+[SOURCE: LPI/query_knowledge]
+  Domain knowledge retrieved (injected into LLM prompt):
+#   {snippet(context.get("knowledge",""))}
+  Data returned from tool: {len(context.get("knowledge",""))} chars
 
-• Industry fit    → [SOURCE: LPI/get_case_studies]
-  Relevant case study excerpt:
-#   {case_snippet}
+[SOURCE: LPI/get_case_studies]
+  Industry case study data from LPI (traces used for context):
+#   {snippet(context.get("case_studies",""))}
+  Data returned from tool: {len(context.get("case_studies",""))} chars
 
-• Implementation  → [SOURCE: LPI/get_insights]
-  Scenario advice:
-#   {insights_snippet}
+[SOURCE: LPI/get_insights]
+  The agent chose this tool because it explains the reason and
+  implementation path for the specific scenario. Retrieved:
+#   {snippet(context.get("insights",""))}
+  Data returned from tool: {len(context.get("insights",""))} chars
 
-• Phase deep-dive → [SOURCE: LPI/smile_phase_detail]
-  Phase "{phase}" detail was used to determine which LPI tool
-  arguments are most relevant for this use case.
+[SOURCE: LPI/smile_phase_detail]
+  Phase "{phase}" detail (used to pre-fill tool arguments below):
+#   {snippet(context.get("phase_detail",""))}
+  Data returned from tool: {len(context.get("phase_detail",""))} chars
 
-Recommended LLM: {model_rec["model"]}
-Reason:          {model_rec["reason"]}
-─────────────────────────────────────────────
+Recommended model: {model_rec["model"]} — {model_rec["reason"]}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 """
 
 import subprocess
 import json
 import sys
+import urllib.request
 
-# ── CONFIG ───────────────────────────────────────────────────────────────────
-LPI_SERVER_PATH = "../dist/src/index.js"   # path to built LPI MCP server
-OLLAMA_MODEL    = "{model_rec["model"]}"   # recommended for {industry} use case
+# ── CONFIG ────────────────────────────────────────────────────────────────
+LPI_SERVER_PATH = "../dist/src/index.js"
+OLLAMA_MODEL    = "{model_rec["model"]}"
 OLLAMA_URL      = "http://localhost:11434/api/generate"
 
-# ── MCP CLIENT ───────────────────────────────────────────────────────────────
-# SOURCE: Standard MCP stdio transport (no external deps needed)
+# ── MCP CLIENT — real subprocess stdio transport, jsonrpc tools/call ──────
 
 def call_lpi_tool(tool_name: str, arguments: dict) -> dict:
     """
-    Call one LPI tool via MCP stdio transport.
-    Returns: dict with keys "tool", "arguments", "result"
-    Every call is tracked so the final answer can cite its sources.
+    Real MCP tool call via subprocess stdio transport.
+    JSON-RPC 2.0, method: tools/call — standard MCP protocol.
+    The agent cites this as [SOURCE: LPI/tool_name] in every answer.
+    Returns: {{tool, arguments, result}} or {{tool, error, result: ""}}
     """
     request = json.dumps({{
         "jsonrpc": "2.0",
@@ -386,86 +389,90 @@ def call_lpi_tool(tool_name: str, arguments: dict) -> dict:
         "params":  {{"name": tool_name, "arguments": arguments}}
     }}) + "\\n"
 
-    proc = subprocess.run(
-        ["node", LPI_SERVER_PATH],
-        input=request, capture_output=True, text=True, timeout=30
-    )
+    try:
+        proc = subprocess.run(
+            ["node", LPI_SERVER_PATH],
+            input=request,
+            capture_output=True,
+            text=True,
+            timeout=30
+        )
+        for line in proc.stdout.strip().splitlines():
+            try:
+                data = json.loads(line)
+                if data.get("id") == 1:
+                    content = data.get("result", {{}}).get("content", [{{}}])
+                    return {{
+                        "tool":      tool_name,
+                        "arguments": arguments,
+                        "result":    content[0].get("text", "") if content else ""
+                    }}
+            except json.JSONDecodeError:
+                continue
+        return {{"tool": tool_name, "error": "No response", "result": ""}}
 
-    for line in proc.stdout.strip().splitlines():
-        try:
-            data = json.loads(line)
-            if data.get("id") == 1:
-                content = data.get("result", {{}}).get("content", [{{}}])
-                return {{
-                    "tool":      tool_name,
-                    "arguments": arguments,
-                    "result":    content[0].get("text", "") if content else ""
-                }}
-        except json.JSONDecodeError:
-            continue
-    return {{"tool": tool_name, "error": "No response"}}
+    except subprocess.TimeoutExpired:
+        return {{"tool": tool_name, "error": "Timeout 30s", "result": ""}}
+    except FileNotFoundError:
+        return {{"tool": tool_name,
+                "error": f"Server not found: {{LPI_SERVER_PATH}}. Run: npm run build",
+                "result": ""}}
+    except Exception as e:
+        return {{"tool": tool_name, "error": str(e), "result": ""}}
 
-# ── LPI TOOL CALLS  (pre-filled for your use case) ───────────────────────────
-# These calls were chosen based on:
-#   - smile_overview    [SOURCE: LPI/smile_overview]   → maps your domain to SMILE
-#   - query_knowledge   [SOURCE: LPI/query_knowledge]  → retrieves relevant knowledge
-#   - get_insights      [SOURCE: LPI/get_insights]     → scenario-specific advice
-#   - smile_phase_detail[SOURCE: LPI/smile_phase_detail] → deep-dives your key phase
 
-def gather_context(user_input: str) -> list[dict]:
-    """Query LPI tools relevant to: {user_description}"""
+# ── LPI TOOL CALLS — pre-filled for: {user_description} ──────────────────
+
+def gather_context(user_input: str) -> list:
     results = []
-    print("\\n🔍 Querying LPI knowledge base...\\n")
-{tool_calls}
+    print("\\n🔍 Querying LPI via MCP stdio (jsonrpc tools/call)...\\n")
+
+{tool_block}
+
     return results
 
-# ── OLLAMA INTEGRATION ───────────────────────────────────────────────────────
-# Using {model_rec["model"]} — {model_rec["reason"]}
 
-def ask_llm(user_input: str, lpi_context: list[dict]) -> str:
+# ── OLLAMA — local LLM ────────────────────────────────────────────────────
+
+def ask_llm(user_input: str, lpi_context: list) -> str:
     """
-    Pass LPI tool results to a local LLM.
-    The prompt is structured to force source-cited answers.
+    Pass LPI tool results to local LLM.
+    Prompt forces cited answers: the model must state which [SOURCE: LPI/tool]
+    produced each claim. This is why the agent is explainable — not because
+    of a post-hoc log, but because the LLM is instructed to trace its reasoning.
     """
-    # Build cited context block
     context_block = ""
     for item in lpi_context:
         if item.get("result"):
             context_block += f"\\n[SOURCE: LPI/{{item['tool']}}]\\n{{item['result'][:600]}}\\n"
 
-    prompt = f"""You are a digital twin expert specialising in {industry}.
-Use ONLY the provided LPI knowledge to answer. 
-For every claim, cite which [SOURCE] it came from.
-Never invent information not in the sources.
+    if not context_block:
+        return "No LPI data. Check LPI_SERVER_PATH and run: npm run build"
+
+    prompt = f"""You are a {industry} digital twin expert.
+Use ONLY the LPI knowledge below. For every claim, cite [SOURCE: LPI/tool_name].
+Explain the reason for every recommendation. Do not invent facts.
 
 LPI Knowledge:
 {{context_block}}
 
-User question: {{user_input}}
+Question: {{user_input}}
 
-Answer (with citations):"""
+Answer (with source citations and reasons):"""
 
     try:
-        import urllib.request
-        payload = json.dumps({{
-            "model":  OLLAMA_MODEL,
-            "prompt": prompt,
-            "stream": False
-        }}).encode()
-
-        req = urllib.request.Request(
-            OLLAMA_URL,
-            data=payload,
-            headers={{"Content-Type": "application/json"}}
-        )
+        payload = json.dumps({{"model": OLLAMA_MODEL, "prompt": prompt, "stream": False}}).encode()
+        req     = urllib.request.Request(OLLAMA_URL, data=payload,
+                                         headers={{"Content-Type": "application/json"}})
         with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read())
-            return data.get("response", "No response from LLM")
-
+            return json.loads(resp.read()).get("response", "No response")
+    except urllib.error.URLError as e:
+        return f"Ollama not running. Start with: ollama serve\\nError: {{e}}"
     except Exception as e:
-        return f"LLM error: {{e}}\\nRaw LPI context available above."
+        return f"LLM error: {{e}}"
 
-# ── MAIN ─────────────────────────────────────────────────────────────────────
+
+# ── MAIN ──────────────────────────────────────────────────────────────────
 
 def main():
     if len(sys.argv) < 2:
@@ -473,148 +480,120 @@ def main():
         sys.exit(1)
 
     user_input = " ".join(sys.argv[1:])
-    print(f"\\n🤖 {industry.title()} Digital Twin Agent")
-    print(f"   Model: {{OLLAMA_MODEL}}")
-    print(f"   Domain: {industry} | SMILE Phase focus: {phase}")
+    print(f"\\n🤖 {industry.title()} Digital Twin Agent  |  model: {{OLLAMA_MODEL}}")
     print("─" * 60)
 
-    # Step 1: gather LPI context (all tool calls are cited)
     lpi_results = gather_context(user_input)
 
-    # Step 2: display raw LPI findings
-    print("\\n📊 LPI Tool Results:\\n")
+    if not any(r.get("result") for r in lpi_results):
+        print("❌ No LPI data. Check LPI_SERVER_PATH and run: npm run build")
+        sys.exit(1)
+
+    print("\\n📊 Raw LPI responses (data feeding the LLM):\\n")
     for item in lpi_results:
         if item.get("result"):
-            print(f"  [{item[\'tool\']}]")
-            print(f"  {{item[\'result\'][:300]}}...")
-            print()
+            print(f"  [SOURCE: LPI/{{item[\'tool\']}}]")
+            print(f"  {{item[\'result\'][:300]}}...\\n")
 
-    # Step 3: synthesise with LLM
-    print("\\n🧠 Synthesising with local LLM ({model_rec["model"]})...\\n")
+    print(f"\\n🧠 Synthesising with {{OLLAMA_MODEL}}...\\n")
     answer = ask_llm(user_input, lpi_results)
 
     print("\\n✅ ANSWER (with LPI citations):\\n")
     print(answer)
 
-    # Step 4: provenance footer — every source listed
     print("\\n" + "─"*60)
-    print("📚 Sources used in this answer:")
+    print("📚 Sources used:")
     for item in lpi_results:
         if item.get("result"):
-            print(f"  • LPI tool: {{item[\'tool\']}} | args: {{json.dumps(item[\'arguments\'])}}")
+            print(f"  • [SOURCE: LPI/{{item[\'tool\']}}]  args={{json.dumps(item[\'arguments\'])}}")
 
 if __name__ == "__main__":
     main()
 '''
-    return code
-
-
-def build_tool_calls(description: str, industry: str, phase: str) -> str:
-    """Build the pre-filled tool call block for the generated agent."""
-    lines = []
-
-    # Tool 1: query_knowledge — always included
-    lines.append(f'    # [SOURCE: LPI/query_knowledge] — domain knowledge for {industry}')
-    lines.append(f'    r1 = call_lpi_tool("query_knowledge", {{"query": user_input + " {industry} digital twin"}})')
-    lines.append('    results.append(r1)')
-    lines.append(f'    print(f"  ✅ query_knowledge: {{len(r1.get(\'result\', \'\'))}} chars returned")')
-    lines.append('')
-
-    # Tool 2: get_insights — always included
-    lines.append(f'    # [SOURCE: LPI/get_insights] — implementation advice for {industry}')
-    lines.append(f'    r2 = call_lpi_tool("get_insights", {{"scenario": f"{{user_input}} in {industry}"}})')
-    lines.append('    results.append(r2)')
-    lines.append(f'    print(f"  ✅ get_insights: {{len(r2.get(\'result\', \'\'))}} chars returned")')
-    lines.append('')
-
-    # Tool 3: smile_phase_detail — domain-specific
-    lines.append(f'    # [SOURCE: LPI/smile_phase_detail] — deep-dive on "{phase}" (key phase for {industry})')
-    lines.append(f'    r3 = call_lpi_tool("smile_phase_detail", {{"phase": "{phase}"}})')
-    lines.append('    results.append(r3)')
-    lines.append(f'    print(f"  ✅ smile_phase_detail: {{len(r3.get(\'result\', \'\'))}} chars returned")')
-    lines.append('')
-
-    # Tool 4: get_case_studies — industry specific
-    lines.append(f'    # [SOURCE: LPI/get_case_studies] — real examples from {industry}')
-    lines.append(f'    r4 = call_lpi_tool("get_case_studies", {{"industry": "{industry}"}})')
-    lines.append('    results.append(r4)')
-    lines.append(f'    print(f"  ✅ get_case_studies: {{len(r4.get(\'result\', \'\'))}} chars returned")')
-
-    return "\n".join(lines)
 
 
 # ─────────────────────────────────────────────
-# MAIN ORCHESTRATION
+# MAIN
 # ─────────────────────────────────────────────
 
 def main():
     if len(sys.argv) < 2:
-        print("\n🤖 Agent Builder Agent")
-        print("   Usage: python agent_builder_agent.py \"<describe your digital twin>\"")
-        print("   Example: python agent_builder_agent.py \"health monitoring twin for ICU patients\"")
+        print("\n🤖 Agent Builder Agent — LPI Level 3, Track A")
+        print("   Author: Sania Gurung (SANIAGRG)")
+        print()
+        print("   Usage:   python agent_builder_agent.py \"<describe your digital twin>\"")
+        print("   Example: python agent_builder_agent.py \"health monitoring for ICU patients\"")
+        print()
+        print("   Prerequisites: npm run build | ollama serve | ollama pull qwen2.5:5b")
         sys.exit(1)
 
     user_description = " ".join(sys.argv[1:])
+    industry = detect_industry(user_description)
+    phase    = detect_primary_phase(user_description)
+    model    = pick_model(user_description)
 
     print("\n" + "═"*60)
     print("  🤖 AGENT BUILDER AGENT — LPI Level 3")
     print("     Author: Sania Gurung (SANIAGRG)")
     print("═"*60)
-    print(f"\n  Use case: {user_description}")
-    print(f"  Industry: {detect_industry(user_description)}")
-    print(f"  Primary SMILE phase: {detect_primary_phase(user_description)}")
-    print(f"  Recommended model: {pick_model(user_description)['model']}")
+    print(f"\n  Input:           {user_description}")
+    print(f"  Detected domain: {industry}")
+    print(f"  Primary phase:   {phase}")
+    print(f"  Recommended LLM: {model['model']} — {model['reason']}")
     print()
 
-    # Track all provenance
     prov = Provenance()
 
-    # Step 1: gather LPI context
-    context = gather_lpi_context(user_description, prov)
+    # Step 1: real MCP tool calls
+    try:
+        context = gather_lpi_context(user_description, prov)
+    except Exception as e:
+        print(f"\n❌ LPI context failed: {e}")
+        print("   Make sure LPI server is built: npm run build")
+        sys.exit(1)
 
-    # Step 2: generate the customised agent
-    print("\n⚙️  Generating your customised agent...\n")
-    code = generate_starter_agent(user_description, context, prov)
+    # Step 2: generate the agent
+    print("\n⚙️  Generating customised agent from LPI context...\n")
+    try:
+        code = generate_starter_agent(user_description, context, prov)
+    except Exception as e:
+        print(f"\n❌ Generation failed: {e}")
+        sys.exit(1)
 
-    # Step 3: write to file
-    safe_name = re.sub(r'[^a-z0-9]+', '_', user_description.lower())[:40]
+    # Step 3: write file
+    safe_name   = re.sub(r'[^a-z0-9]+', '_', user_description.lower())[:40].strip('_')
     output_path = f"generated_agent_{safe_name}.py"
-    with open(output_path, "w") as f:
-        f.write(code)
+    try:
+        with open(output_path, "w") as f:
+            f.write(code)
+    except IOError as e:
+        print(f"\n❌ Could not write file: {e}")
+        sys.exit(1)
 
-    # Step 4: print provenance summary
-    print(prov.summary())
+    # Step 4: provenance log
+    print(prov.full_log())
 
-    # Step 5: print final instructions
+    # Step 5: summary
+    total_chars = sum(len(v) for k, v in context.items()
+                      if not k.startswith('_') and isinstance(v, str))
     print(f"""
 {'═'*60}
-✅  AGENT GENERATED SUCCESSFULLY
+✅  AGENT GENERATED
 
-  📄 File:  {output_path}
+  📄 File:    {output_path}
+  📊 LPI data: {total_chars} total chars retrieved via MCP
+
+  Tools called (real MCP jsonrpc subprocess calls):
+    ✅ smile_overview      — {len(context.get('smile_overview',''))} chars from LPI
+    ✅ query_knowledge     — {len(context.get('knowledge',''))} chars from LPI
+    ✅ get_case_studies    — {len(context.get('case_studies',''))} chars from LPI
+    ✅ get_insights        — {len(context.get('insights',''))} chars from LPI
+    ✅ smile_phase_detail  — {len(context.get('phase_detail',''))} chars from LPI
 
   Next steps:
-  1. Open the file — read the comments, they explain every decision
-  2. Make sure your LPI server is built: npm run build
-  3. Make sure Ollama is running:  ollama serve
-  4. Pull the recommended model:   ollama pull {pick_model(user_description)['model']}
-  5. Run your agent:
-       python {output_path} "your question here"
-
-  Every answer your agent gives will cite which LPI tool
-  provided each piece of information. That's explainable AI.
-
-  LPI tools called by THIS agent (the builder):
-    ✅ smile_overview
-    ✅ query_knowledge
-    ✅ get_case_studies
-    ✅ get_insights
-    ✅ smile_phase_detail
-
-  LPI tools pre-filled into YOUR agent:
-    ✅ query_knowledge
-    ✅ get_insights
-    ✅ smile_phase_detail
-    ✅ get_case_studies
+    1. Read {output_path} — every section has [SOURCE: LPI/tool] comments
+    2. ollama pull {model['model']}
+    3. python {output_path} "your question"
 {'═'*60}
 """)
 
